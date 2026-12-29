@@ -1,0 +1,93 @@
+name: Build SideStore AuthFix IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: authfix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      PATCH_COMMIT: 963bb456041407535948aed989185cce8c129073
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: "27.2"
+
+      - name: Apply verified SideSign PR 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C Dependencies/SideSign fetch --no-tags --depth=2 https://github.com/SideStore/SideSign.git refs/pull/15/head
+          test "$(git -C Dependencies/SideSign rev-parse FETCH_HEAD)" = "$PATCH_COMMIT"
+          git -C Dependencies/SideSign show --format= --binary "$PATCH_COMMIT" > "$RUNNER_TEMP/sidesign-authfix.patch"
+          git -C Dependencies/SideSign apply --check "$RUNNER_TEMP/sidesign-authfix.patch"
+          git -C Dependencies/SideSign apply "$RUNNER_TEMP/sidesign-authfix.patch"
+          git -C Dependencies/SideSign diff --check
+          git -C Dependencies/SideSign diff --stat
+          grep -q 'X-Apple-I-Client-Bundle-Id' Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift
+          grep -q 'X-Apple-Client-App-Name' Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift
+
+      - name: Install packaging tools
+        run: brew install ldid xcbeautify
+
+      - name: Set experimental version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 scripts/ci/workflow.py get-marketing-version)"
+          python3 scripts/ci/workflow.py set-marketing-version "${VERSION}-$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}+$(git rev-parse --short HEAD)"
+
+      - name: Build SideStore
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          NSUnbufferedIO=YES make -B build 2>&1 | tee build/logs/authfix-build.log | xcbeautify --renderer github-actions
+          make fakesign
+          make ipa
+
+      - name: Verify IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -tq SideStore.ipa
+          unzip -p SideStore.ipa Payload/SideStore.app/Info.plist > "$RUNNER_TEMP/authfix-info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$RUNNER_TEMP/authfix-info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RUNNER_TEMP/authfix-info.plist"
+          mv SideStore.ipa SideStore-AuthFix.ipa
+          shasum -a 256 SideStore-AuthFix.ipa > SideStore-AuthFix.sha256
+          cat SideStore-AuthFix.sha256
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: SideStore-AuthFix
+          path: |
+            SideStore-AuthFix.ipa
+            SideStore-AuthFix.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: AuthFix-build-log
+          path: build/logs/authfix-build.log
+          if-no-files-found: ignore
+          retention-days: 3
